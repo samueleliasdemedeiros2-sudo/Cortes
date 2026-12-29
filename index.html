@@ -282,6 +282,8 @@
                         Seja VIP
                     </button>
 
+                    <button id="accountButton" onclick="abrirConta()" class="px-3 h-10 rounded-xl btn-dark text-xs font-bold">Entrar</button>
+
                     <button
                         onclick="abrirAdmin()"
                         class="w-10 h-10 rounded-xl btn-dark flex items-center justify-center text-zinc-400 hover:text-white"
@@ -1717,6 +1719,9 @@ async function iniciarSessao() {
 
         const payload = {};
 
+        const visitorKey = localStorage.getItem("clipforge_vkey");
+        if (visitorKey) payload.visitorKey = visitorKey;
+
         if (usuario.userId) {
             payload.userId =
                 usuario.userId;
@@ -1730,7 +1735,8 @@ async function iniciarSessao() {
 
                     headers: {
                         "Content-Type":
-                            "application/json"
+                            "application/json",
+                            ...authHeaders()
                     },
 
                     body:
@@ -1740,6 +1746,14 @@ async function iniciarSessao() {
 
         const data =
             await response.json();
+
+        if (data.visitorKey) localStorage.setItem("clipforge_vkey", data.visitorKey);
+        conta = data.user?.account || null;
+        atualizarBotaoConta();
+        if (response.status === 401) {
+            if (data.error === "ACCOUNT_LOGIN_REQUIRED") abrirConta();
+            else mostrarAviso("Não foi possível recuperar este perfil. Fale com o suporte.");
+        }
 
         if (data.token) {
 
@@ -2571,6 +2585,91 @@ async function inicializar() {
 
 inicializar();
 
+</script>
+
+<dialog id="accountDialog" style="background:#111318;color:#fff;border:1px solid #333;border-radius:16px;padding:20px;width:min(92vw,360px)">
+    <h2 class="font-black text-lg mb-3">Sua conta</h2>
+    <div id="accountInfo" class="text-sm mb-3"></div>
+    <div id="accountFields">
+        <input id="accName" placeholder="Nome (só no cadastro)" autocomplete="name" maxlength="80" class="w-full mb-2 p-3 rounded-xl bg-black">
+        <input id="accEmail" type="email" placeholder="E-mail" autocomplete="email" class="w-full mb-2 p-3 rounded-xl bg-black">
+        <input id="accPassword" type="password" placeholder="Senha (mín. 8)" autocomplete="current-password" class="w-full mb-3 p-3 rounded-xl bg-black">
+        <button onclick="enviarConta('signin')" class="w-full btn-main rounded-xl p-3 text-sm font-bold mb-2">Entrar</button>
+        <button onclick="enviarConta('register')" class="w-full btn-dark rounded-xl p-3 text-sm font-bold">Criar conta</button>
+    </div>
+    <button id="accountLogout" onclick="sairConta()" class="w-full btn-dark rounded-xl p-3 text-sm font-bold" hidden>Sair</button>
+    <p id="accountError" class="text-xs text-red-400 mt-2" aria-live="polite"></p>
+    <button onclick="document.getElementById('accountDialog').close()" class="w-full text-xs text-zinc-500 mt-3">Continuar como está</button>
+</dialog>
+
+<script>
+var conta = null;
+
+function mostrarAviso(texto) {
+    abrirConta();
+    $("accountError").textContent = texto;
+}
+
+function atualizarBotaoConta() {
+    $("accountButton").textContent = conta ? conta.name.split(" ")[0] : "Entrar";
+}
+
+function abrirConta() {
+    $("accountError").textContent = "";
+    $("accountInfo").textContent = conta ? `${conta.name} (${conta.email})` : "";
+    $("accountFields").hidden = Boolean(conta);
+    $("accountLogout").hidden = !conta;
+    if (!$("accountDialog").open) $("accountDialog").showModal();
+}
+
+async function enviarConta(acao) {
+    try {
+        const response = await fetch(`${BACKEND_URL}/api/auth/${acao}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders() },
+            body: JSON.stringify({
+                name: $("accName").value,
+                email: $("accEmail").value,
+                password: $("accPassword").value
+            })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Falha na conta.");
+
+        // Guarda o perfil de visitante deste aparelho para restaurar ao sair.
+        if (acao === "signin" && !conta && usuario.userId !== data.user.id) {
+            const uid = localStorage.getItem("clipforge_uid");
+            const key = localStorage.getItem("clipforge_vkey");
+            if (uid && key) localStorage.setItem("clipforge_visitor_backup", JSON.stringify({ uid, key }));
+        }
+        localStorage.removeItem("clipforge_vkey");
+        localStorage.setItem("clipforge_uid", data.user.id);
+        localStorage.setItem(SESSION_STORAGE_KEY, data.token);
+        location.reload();
+    } catch (error) {
+        $("accountError").textContent = error.message;
+    }
+}
+
+async function sairConta() {
+    try {
+        const response = await fetch(`${BACKEND_URL}/api/auth/logout`, { method: "POST", headers: authHeaders() });
+        if (!response.ok) throw new Error();
+    } catch (error) {
+        $("accountError").textContent = "Não foi possível sair. Verifique a conexão.";
+        return;
+    }
+    const backup = JSON.parse(localStorage.getItem("clipforge_visitor_backup") || "null");
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    localStorage.removeItem("clipforge_uid");
+    localStorage.removeItem("clipforge_vkey");
+    if (backup) {
+        localStorage.setItem("clipforge_uid", backup.uid);
+        localStorage.setItem("clipforge_vkey", backup.key);
+        localStorage.removeItem("clipforge_visitor_backup");
+    }
+    location.reload();
+}
 </script>
 
 </body>
