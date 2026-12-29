@@ -1628,6 +1628,28 @@ async function initDatabase() {
                     external_reference TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS accounts (
+                    user_id VARCHAR(64) PRIMARY KEY REFERENCES users(id),
+                    name VARCHAR(80) NOT NULL,
+                    email VARCHAR(254) NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at BIGINT NOT NULL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS accounts_email_uq
+                    ON accounts (lower(email));
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash CHAR(64) PRIMARY KEY,
+                    user_id VARCHAR(64) NOT NULL REFERENCES users(id),
+                    expires_at BIGINT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS visitor_keys (
+                    user_id VARCHAR(64) PRIMARY KEY REFERENCES users(id),
+                    key_hash CHAR(64) NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS webhooks (
                     event_key VARCHAR(128) PRIMARY KEY,
                     created_at BIGINT
@@ -1672,6 +1694,27 @@ async function initDatabase() {
                     user.id,
                     user
                 );
+            }
+
+            const keysRes = await pgPool.query("SELECT user_id, key_hash FROM visitor_keys");
+            for (const row of keysRes.rows) {
+                const u = users.get(String(row.user_id));
+                if (u) u.keyHash = row.key_hash;
+            }
+
+            const accountsRes = await pgPool.query("SELECT user_id, name, email FROM accounts");
+            for (const row of accountsRes.rows) {
+                const u = users.get(String(row.user_id));
+                if (u) u.account = { name: row.name, email: row.email };
+            }
+
+            await pgPool.query("DELETE FROM sessions WHERE expires_at < $1", [now()]);
+            const sessionsRes = await pgPool.query("SELECT * FROM sessions");
+            for (const row of sessionsRes.rows) {
+                sessions.set(row.token_hash, {
+                    userId: String(row.user_id),
+                    expiresAt: Number(row.expires_at)
+                });
             }
 
             const paymentsRes =
@@ -3942,6 +3985,9 @@ function publicUser(
         isUserVip(user);
 
     return {
+        account:
+            user.account || null,
+
         id:
             user.id,
 
@@ -4000,64 +4046,12 @@ function getBearerToken(
     return "";
 }
 
-function requireUser(
-    req,
-    res,
-    next
-) {
-    const token =
-        getBearerToken(req);
-
-    let user = null;
-
-    if (token) {
-        const session =
-            sessions.get(
-                token
-            );
-
-        if (
-            session &&
-            session.expiresAt >
-                now()
-        ) {
-            user =
-                users.get(
-                    session.userId
-                );
-        }
-    }
-
-    if (
-        !user &&
-        !IS_PROD
-    ) {
-        const headerId =
-            safeString(
-                req.headers[
-                    "x-user-id"
-                ]
-            ).trim();
-
-        if (headerId) {
-            user =
-                ensureUser(
-                    headerId
-                );
-        }
-    }
-
+function requireUser(req, res, next) {
+    const user = userFromToken(getBearerToken(req));
     if (!user) {
-        return jsonError(
-            res,
-            401,
-            "Sessao invalida ou nao autenticada."
-        );
+        return jsonError(res, 401, "Sessao invalida ou nao autenticada.");
     }
-
-    req.user =
-        user;
-
+    req.user = user;
     next();
 }
 
@@ -4098,86 +4092,178 @@ function requireAdmin(
    LOGIN
 ============================================================ */
 
-app.post(
-    "/api/auth/login",
-    (req, res) => {
-        const requestedId =
-            safeString(
-                req.body?.userId
-            ).trim();
+const sha256 = (v) =>
+    crypto.createHash("sha256").update(String(v)).digest("hex");
 
-        const existingToken =
-            getBearerToken(
-                req
-            );
+// IDs antigos (sem chave) so podem ser reivindicados ate esta data.
+const LEGACY_CLAIM_UNTIL = Date.parse(process.env.LEGACY_CLAIM_UNTIL || "") || 0;
 
-        let user = null;
+function userFromToken(token) {
+    if (!token) return null;
+    const session = sessions.get(sha256(token));
+    if (!session || session.expiresAt <= now()) return null;
+    return users.get(session.userId) || null;
+}
 
-        if (existingToken) {
-            const session =
-                sessions.get(
-                    existingToken
-                );
-
-            if (
-                session &&
-                session.expiresAt >
-                    now()
-            ) {
-                user =
-                    users.get(
-                        session.userId
-                    );
-            }
-        }
-
-        // Este produto usa identificador local de visitante (sem login por senha).
-        // Ao perder a sessao em memoria apos reinicio do servidor, permita renovar
-        // o token para o mesmo ID persistido no navegador, em vez de bloquear a conta.
-        // Para contas com dados sensiveis, substituir por autenticacao real.
-
-        if (!user) {
-            user =
-                ensureUser(
-                    requestedId ||
-                        randomId(
-                            "user_"
-                        )
-                );
-        }
-
-        const token =
-            randomToken(
-                48
-            );
-
-        sessions.set(
-            token,
-            {
-                userId:
-                    user.id,
-
-                expiresAt:
-                    now() +
-                    SESSION_TTL_MS
-            }
+async function createSession(user) {
+    const token = randomToken(48);
+    const expiresAt = now() + SESSION_TTL_MS;
+    if (pgPool) {
+        await pgPool.query(
+            "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1,$2,$3)",
+            [sha256(token), user.id, expiresAt]
         );
-
-        res.json({
-            ok: true,
-
-            token,
-
-            session:
-                token,
-
-            user:
-                publicUser(
-                    user
-                )
-        });
     }
-);
+    sessions.set(sha256(token), { userId: user.id, expiresAt });
+    return token;
+}
+
+async function issueVisitorKey(user) {
+    const key = randomToken(32);
+    user.keyHash = sha256(key); // antes de qualquer await: evita dupla reivindicacao
+    try {
+        await persistUserData(user);
+        if (pgPool) {
+            await pgPool.query(
+                "INSERT INTO visitor_keys (user_id, key_hash) VALUES ($1,$2)",
+                [user.id, user.keyHash]
+            );
+        }
+    } catch (error) {
+        delete user.keyHash;
+        throw error;
+    }
+    return key;
+}
+
+function scrypt(password, salt) {
+    return new Promise((resolve, reject) =>
+        crypto.scrypt(password, salt, 64, (e, k) => (e ? reject(e) : resolve(k)))
+    );
+}
+
+async function hashPassword(password) {
+    const salt = randomToken(16);
+    return salt + ":" + (await scrypt(password, salt)).toString("hex");
+}
+
+async function checkPassword(password, stored) {
+    const [salt, hash] = String(stored || "x:00").split(":");
+    const got = await scrypt(password, salt);
+    const want = Buffer.from(hash, "hex");
+    return want.length === got.length && crypto.timingSafeEqual(want, got);
+}
+
+function sessionReply(res, token, user, extra = {}) {
+    res.json({ ok: true, token, session: token, user: publicUser(user), ...extra });
+}
+
+const authRoute = (handler) => async (req, res) => {
+    try {
+        await handler(req, res);
+    } catch (error) {
+        console.error("[Auth]", error.message);
+        jsonError(res, 500, "Nao foi possivel concluir. Tente novamente.");
+    }
+};
+
+// Entrada de visitante.
+app.post("/api/auth/login", rateLimitMiddleware(20, 60000), authRoute(async (req, res) => {
+    let user = userFromToken(getBearerToken(req));
+    let visitorKey;
+
+    if (!user) {
+        const requestedId = safeString(req.body?.userId).trim();
+        const known = isValidUserId(requestedId) ? users.get(requestedId) : null;
+
+        if (known) {
+            if (known.account) {
+                return jsonError(res, 401, "ACCOUNT_LOGIN_REQUIRED");
+            }
+            if (known.keyHash) {
+                if (sha256(safeString(req.body?.visitorKey)) !== known.keyHash) {
+                    return jsonError(res, 401, "VISITOR_KEY_INVALID");
+                }
+            } else if (now() > LEGACY_CLAIM_UNTIL) {
+                return jsonError(res, 401, "LEGACY_CLAIM_CLOSED");
+            } else {
+                console.log(`[Auth] ID antigo reivindicado: ${known.id} ip=${req.ip}`);
+            }
+            user = ensureUser(known.id);
+        } else {
+            // Nunca cria uma conta com um ID escolhido pelo cliente.
+            user = ensureUser("");
+        }
+    }
+
+    if (!user.account && !user.keyHash) {
+        visitorKey = await issueVisitorKey(user);
+    }
+
+    sessionReply(res, await createSession(user), user, { visitorKey });
+}));
+
+app.post("/api/auth/register", rateLimitMiddleware(5, 60000), requireUser, authRoute(async (req, res) => {
+    if (!pgPool) return jsonError(res, 503, "Cadastro indisponivel no momento.");
+
+    const user = req.user;
+    const name = safeString(req.body?.name).trim();
+    const email = safeString(req.body?.email).trim().toLowerCase();
+    const password = safeString(req.body?.password);
+
+    if (name.length < 2 || name.length > 80) return jsonError(res, 400, "Informe seu nome.");
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonError(res, 400, "E-mail invalido.");
+    if (password.length < 8 || password.length > 128) return jsonError(res, 400, "A senha deve ter de 8 a 128 caracteres.");
+    if (user.account) return jsonError(res, 409, "Este perfil ja tem conta.");
+
+    const passwordHash = await hashPassword(password);
+    try {
+        await persistUserData(user);
+        await pgPool.query(
+            "INSERT INTO accounts (user_id, name, email, password_hash, created_at) VALUES ($1,$2,$3,$4,$5)",
+            [user.id, name, email, passwordHash, now()]
+        );
+    } catch (error) {
+        if (error.code === "23505") return jsonError(res, 409, "Nao foi possivel cadastrar com este e-mail.");
+        throw error;
+    }
+    user.account = { name, email };
+
+    // Encerra as sessoes anteriores do visitante.
+    await pgPool.query("DELETE FROM sessions WHERE user_id = $1", [user.id]);
+    for (const [key, session] of sessions) {
+        if (session.userId === user.id) sessions.delete(key);
+    }
+
+    sessionReply(res, await createSession(user), user);
+}));
+
+app.post("/api/auth/signin", rateLimitMiddleware(5, 60000), authRoute(async (req, res) => {
+    if (!pgPool) return jsonError(res, 503, "Login indisponivel no momento.");
+
+    const email = safeString(req.body?.email).trim().toLowerCase();
+    const password = safeString(req.body?.password).slice(0, 129);
+    const found = await pgPool.query(
+        "SELECT user_id, password_hash FROM accounts WHERE lower(email) = $1",
+        [email]
+    );
+    const row = found.rows[0];
+    const valid = await checkPassword(password, row?.password_hash);
+    const user = row && valid ? users.get(String(row.user_id)) : null;
+
+    if (!user) return jsonError(res, 401, "E-mail ou senha incorretos.");
+
+    sessionReply(res, await createSession(user), user);
+}));
+
+app.post("/api/auth/logout", authRoute(async (req, res) => {
+    const token = getBearerToken(req);
+    if (token) {
+        sessions.delete(sha256(token));
+        if (pgPool) await pgPool.query("DELETE FROM sessions WHERE token_hash = $1", [sha256(token)]);
+    }
+    res.json({ ok: true });
+}));
 
 app.get(
     "/api/auth/me",
