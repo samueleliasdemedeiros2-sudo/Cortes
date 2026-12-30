@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * CLIPFORGE PRO — BACKEND V16.2.1 MP4 ONLY + CORTES DE 60 SEGUNDOS
+ * CLIPFORGE PRO 2.0 — BACKEND MP4 ONLY + MOTOR LOCAL (SEM IA EXTERNA)
  * ============================================================
  * Base: V16.0.1
  *
@@ -206,7 +206,7 @@ const app = express();
 const PORT = Number(process.env.PORT || 10000);
 const HOST = process.env.HOST || "0.0.0.0";
 
-const VERSION = "16.2.6-fast-download-500mb";
+const VERSION = "17.0.0-local-no-ai";
 
 const IS_PROD =
     String(process.env.NODE_ENV || "").toLowerCase() === "production";
@@ -298,40 +298,16 @@ const OUTPUT_DIR =
     path.join(TEMP_ROOT, "outputs");
 
 /* ============================================================
-   OPENROUTER
+   IA EXTERNA DESATIVADA (ClipForge Pro 2.0)
+   Cortes: motor local FFmpeg (cena + distribuição temporal).
 ============================================================ */
 
-const OPENROUTER_API_KEY =
-    process.env.OPENROUTER_API_KEY ||
-    process.env.OPEN_ROUTER_API_KEY ||
-    "";
+const OPENROUTER_API_KEY = "";
+const OPENROUTER_URL = "";
+const OPENROUTER_MODEL = "disabled-local-only";
+const OPENROUTER_FALLBACK_MODELS /* unused */ = [];
+const OPENROUTER_MODELS = [];
 
-const OPENROUTER_URL =
-    process.env.OPENROUTER_URL ||
-    "https://openrouter.ai/api/v1/chat/completions";
-
-const OPENROUTER_MODEL =
-    process.env.OPENROUTER_MODEL ||
-    "google/gemini-2.0-flash-001";
-
-const OPENROUTER_FALLBACK_MODELS = (
-    process.env.OPENROUTER_FALLBACK_MODELS ||
-    [
-        "google/gemini-2.5-flash",
-        "google/gemini-2.5-flash-lite",
-        "google/gemini-2.0-flash-exp:free"
-    ].join(",")
-)
-    .split(",")
-    .map((x) => x.trim())
-    .filter(Boolean);
-
-const OPENROUTER_MODELS = [
-    OPENROUTER_MODEL,
-    ...OPENROUTER_FALLBACK_MODELS.filter(
-        (m) => m !== OPENROUTER_MODEL
-    )
-];
 
 const PUBLIC_BASE_URL = (
     process.env.PUBLIC_BASE_URL ||
@@ -456,8 +432,7 @@ const metrics = {
     pixCreated: 0,
     pixApproved: 0,
     revenueTotal: 0,
-    openRouterRetries: 0,
-    openRouterFallbacks: 0,
+    localAnalyses: 0,
     errors: 0
 };
 
@@ -3062,238 +3037,19 @@ function completeClipsWithFallback(
 }
 
 /* ============================================================
-   OPENROUTER
+   OPENROUTER / IA EXTERNA — REMOVIDO (ClipForge Pro 2.0)
+   Análise de cortes é 100% local via FFmpeg (mudança de cena + grade temporal).
 ============================================================ */
 
-async function requestOpenRouter(
-    model,
-    promptText,
-    videoUrl
-) {
-    const controller =
-        new AbortController();
-
-    const timeout =
-        setTimeout(
-            () =>
-                controller.abort(),
-            120000
-        );
-
-    try {
-        const content = [
-            {
-                type: "text",
-                text: promptText
-            }
-        ];
-
-        if (videoUrl) {
-            content.push({
-                type: "video_url",
-                video_url: {
-                    url: videoUrl
-                }
-            });
-        }
-
-        const response =
-            await fetch(
-                OPENROUTER_URL,
-                {
-                    method: "POST",
-
-                    headers: {
-                        Authorization:
-                            `Bearer ${OPENROUTER_API_KEY}`,
-
-                        "Content-Type":
-                            "application/json",
-
-                        "HTTP-Referer":
-                            OPENROUTER_SITE_URL,
-
-                        "X-Title":
-                            OPENROUTER_SITE_NAME
-                    },
-
-                    body: JSON.stringify({
-                        model,
-
-                        messages: [
-                            {
-                                role:
-                                    "user",
-                                content
-                            }
-                        ],
-
-                        response_format: {
-                            type:
-                                "json_object"
-                        }
-                    }),
-
-                    signal:
-                        controller.signal
-                }
-            );
-
-        const text =
-            await response.text();
-
-        if (!response.ok) {
-            const error =
-                new Error(
-                    `OpenRouter HTTP ${response.status}: ${text.slice(
-                        0,
-                        500
-                    )}`
-                );
-
-            error.status =
-                response.status;
-
-            throw error;
-        }
-
-        try {
-            return JSON.parse(
-                text
-            );
-        } catch (_) {
-            throw new Error(
-                "OpenRouter retornou JSON invalido."
-            );
-        }
-    } finally {
-        clearTimeout(
-            timeout
-        );
-    }
+async function requestOpenRouter() {
+    throw new Error("OpenRouter/IA externa foi removido. Use o motor local.");
 }
 
-async function analyzeWithOpenRouterFallback(
-    promptText,
-    videoUrl,
-    videoDuration
-) {
-    if (
-        !OPENROUTER_API_KEY
-    ) {
-        throw new Error(
-            "OPENROUTER_API_KEY nao configurada."
-        );
-    }
-
-    let lastError =
-        null;
-
-    for (
-        let i = 0;
-        i <
-        OPENROUTER_MODELS.length;
-        i++
-    ) {
-        const model =
-            OPENROUTER_MODELS[i];
-
-        try {
-            console.log(
-                `[IA] Consultando modelo: ${model}`
-            );
-
-            const data =
-                await requestOpenRouter(
-                    model,
-                    promptText,
-                    videoUrl
-                );
-
-            const message =
-                data
-                    ?.choices?.[0]
-                    ?.message
-                    ?.content;
-
-            const parsed =
-                extractJsonFromText(
-                    typeof message ===
-                        "string"
-                        ? message
-                        : JSON.stringify(
-                              message
-                          )
-                );
-
-            const raw =
-                parsed?.clips ||
-                parsed?.cortes ||
-                parsed?.results ||
-                parsed;
-
-            const clips =
-                normalizeClipsScoreFirst(
-                    raw,
-                    videoDuration
-                );
-
-            if (clips.length) {
-                return {
-                    model,
-                    clips
-                };
-            }
-
-            throw new Error(
-                "IA nao retornou cortes validos."
-            );
-        } catch (error) {
-            lastError =
-                error;
-
-            if (
-                error.status ===
-                    401 ||
-                error.status ===
-                    402 ||
-                error.status ===
-                    403
-            ) {
-                console.warn(
-                    `[IA] Falha terminal de credito/autenticacao (${error.status}).`
-                );
-
-                throw error;
-            }
-
-            if (
-                i <
-                OPENROUTER_MODELS.length -
-                    1
-            ) {
-                metrics.openRouterRetries++;
-
-                metrics.openRouterFallbacks++;
-
-                console.warn(
-                    `[IA] Fallback apos falha em ${model}: ${error.message}`
-                );
-            } else {
-                console.warn(
-                    `[IA] Todos os modelos OpenRouter falharam: ${error.message}`
-                );
-            }
-        }
-    }
-
-    throw (
-        lastError ||
-        new Error(
-            "Todos os modelos de IA falharam."
-        )
-    );
+async function analyzeWithOpenRouterFallback() {
+    throw new Error("OpenRouter/IA externa foi removido. Use o motor local.");
 }
+
+
 
 /* ============================================================
    FFMPEG
@@ -6328,166 +6084,7 @@ function parseSingleRange(
     };
 }
 
-/* ============================================================
-   STREAM DA IA
-============================================================ */
-
-const handleAiVideoStreaming =
-    async (
-        req,
-        res
-    ) => {
-        const entry =
-            aiVideoTokens.get(
-                req.params.token
-            );
-
-        if (
-            !entry ||
-            entry.expiresAt <
-                now() ||
-            !fs.existsSync(
-                entry.filePath
-            )
-        ) {
-            return res
-                .status(404)
-                .send(
-                    "Video temporario expirado ou indisponivel."
-                );
-        }
-
-        try {
-            const stat =
-                await fsp.stat(
-                    entry.filePath
-                );
-
-            const fileSize =
-                stat.size;
-
-            const rangeHeader =
-                req.headers.range;
-
-            if (!rangeHeader) {
-                res.writeHead(
-                    200,
-                    {
-                        "Content-Length":
-                            fileSize,
-
-                        "Content-Type":
-                            "video/mp4",
-
-                        "Accept-Ranges":
-                            "bytes"
-                    }
-                );
-
-                if (
-                    req.method ===
-                    "HEAD"
-                ) {
-                    return res.end();
-                }
-
-                return fs
-                    .createReadStream(
-                        entry.filePath
-                    )
-                    .pipe(res);
-            }
-
-            const range =
-                parseSingleRange(
-                    rangeHeader,
-                    fileSize
-                );
-
-            if (
-                !range ||
-                range.invalid
-            ) {
-                res.setHeader(
-                    "Content-Range",
-                    `bytes */${fileSize}`
-                );
-
-                return res
-                    .status(416)
-                    .send(
-                        "Requested Range Not Satisfiable"
-                    );
-            }
-
-            res.writeHead(
-                206,
-                {
-                    "Content-Range":
-                        `bytes ${range.start}-${range.end}/${fileSize}`,
-
-                    "Accept-Ranges":
-                        "bytes",
-
-                    "Content-Length":
-                        range.chunkSize,
-
-                    "Content-Type":
-                        "video/mp4"
-                }
-            );
-
-            if (
-                req.method ===
-                "HEAD"
-            ) {
-                return res.end();
-            }
-
-            const file =
-                fs.createReadStream(
-                    entry.filePath,
-                    {
-                        start:
-                            range.start,
-
-                        end:
-                            range.end
-                    }
-                );
-
-            file.pipe(res);
-        } catch (error) {
-            console.error(
-                "[AI Video] Erro no streaming:",
-                error.message
-            );
-
-            if (
-                !res.headersSent
-            ) {
-                return res
-                    .status(500)
-                    .send(
-                        "Erro ao ler arquivo de video."
-                    );
-            }
-
-            try {
-                res.end();
-            } catch (_) {}
-        }
-    };
-
-app.get(
-    "/api/ai-video/:token",
-    handleAiVideoStreaming
-);
-
-app.head(
-    "/api/ai-video/:token",
-    handleAiVideoStreaming
-);
+/* STREAM DA IA removido — ClipForge Pro 2.0 (sem IA externa) */
 
 /* ============================================================
    HEALTH
@@ -6531,7 +6128,7 @@ app.get(
                     OPENROUTER_MODEL,
 
                 fallbacks:
-                    OPENROUTER_FALLBACK_MODELS
+                    OPENROUTER_FALLBACK_MODELS /* unused */
             },
 
             binaries: {
@@ -6927,7 +6524,7 @@ async function startServer() {
                 );
 
                 console.log(
-                    `  Modelo Primario: ${OPENROUTER_MODEL}`
+                    `  Motor de cortes: local-ffmpeg (sem IA externa)`
                 );
 
                 console.log(
