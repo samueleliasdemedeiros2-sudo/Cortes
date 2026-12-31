@@ -1,8 +1,9 @@
-
 name: Gerar APK ClipForge Pro
 
 on:
   workflow_dispatch:
+  push:
+    paths: ['.github/workflows/android-apk.yml']
 
 permissions:
   contents: read
@@ -23,28 +24,18 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Preparar Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Criar projeto Android
         run: |
-          mkdir -p ClipForge/app/src/main/java/com/clipforgepro/app
-          mkdir -p ClipForge/app/src/main/res/values
+          M=ClipForge/app/src/main
+          mkdir -p $M/java/com/clipforgepro/app $M/res/values $M/res/drawable $M/res/mipmap-anydpi-v26
 
           cat > ClipForge/settings.gradle.kts <<'EOF'
           pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
           }
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
+              repositories { google(); mavenCentral() }
           }
           rootProject.name = "ClipForgePro"
           include(":app")
@@ -62,31 +53,35 @@ jobs:
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
-
           android {
               namespace = "com.clipforgepro.app"
               compileSdk = 35
-
               defaultConfig {
                   applicationId = "com.clipforgepro.app"
-                  minSdk = 26
+                  minSdk = 29
                   targetSdk = 35
                   versionCode = 1
                   versionName = "1.0"
               }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
           }
           EOF
 
-          cat > ClipForge/app/src/main/AndroidManifest.xml <<'EOF'
+          cat > $M/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <application
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:theme="@style/AppTheme"
                   android:label="ClipForge Pro"
-                  android:usesCleartextTraffic="false"
-                  android:hardwareAccelerated="true">
+                  android:icon="@mipmap/ic_launcher"
+                  android:usesCleartextTraffic="false">
                   <activity
                       android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -97,56 +92,122 @@ jobs:
           </manifest>
           EOF
 
-          cat > ClipForge/app/src/main/java/com/clipforgepro/app/MainActivity.kt <<'EOF'
+          cat > $M/res/values/styles.xml <<'EOF'
+          <resources>
+              <color name="bg">#08090D</color>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+                  <item name="android:windowSplashScreenBackground">@color/bg</item>
+                  <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > $M/res/drawable/ic_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#8B5CF6" android:pathData="M40,32 L78,54 L40,76 Z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M30,32 h5 v44 h-5 z" />
+          </vector>
+          EOF
+
+          cat > $M/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EOF
+
+          cat > $M/java/com/clipforgepro/app/MainActivity.kt <<'EOF'
           package com.clipforgepro.app
 
           import android.app.Activity
-          import android.os.Bundle
-          import android.webkit.*
-          import android.content.Intent
-          import android.net.Uri
           import android.app.DownloadManager
+          import android.content.BroadcastReceiver
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
           import android.os.Environment
-          import android.view.ViewGroup
+          import android.provider.MediaStore
+          import android.util.Base64
+          import android.view.View
+          import android.webkit.*
+          import android.widget.Button
           import android.widget.FrameLayout
-          import android.webkit.CookieManager
+          import android.widget.Toast
+          import java.io.OutputStream
+
+          private const val HOST = "cortesdomnr.vercel.app"
 
           class MainActivity : Activity() {
-
               private lateinit var webView: WebView
+              private lateinit var retry: Button
               private var fileCallback: ValueCallback<Array<Uri>>? = null
+              private val pending = mutableSetOf<Long>()
 
-              private val filePicker =
-                  registerForActivityResult(
-                      androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
-                  ) { result ->
-                      val data = result.data
-                      val uris = if (result.resultCode == RESULT_OK) {
-                          WebChromeClient.FileChooserParams.parseResult(
-                              result.resultCode, data
-                          )
-                      } else null
-
-                      fileCallback?.onReceiveValue(uris)
-                      fileCallback = null
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val id = i.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
+                      if (!pending.remove(id)) return
+                      val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                      val uri = dm.getUriForDownloadedFile(id)
+                      if (uri == null) toast("Falha no download")
+                      else share(uri, dm.getMimeTypeForDownloadedFile(id) ?: "*/*")
                   }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-
                   webView = WebView(this)
+                  webView.settings.javaScriptEnabled = true
+                  webView.settings.domStorageEnabled = true
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  webView.addJavascriptInterface(Saver(), "ClipSaver")
 
-                  webView.settings.apply {
-                      javaScriptEnabled = true
-                      domStorageEnabled = true
-                      databaseEnabled = true
-                      allowFileAccess = true
-                      mediaPlaybackRequiresUserGesture = false
+                  retry = Button(this).apply {
+                      text = "Sem conexão. Tentar novamente"
+                      visibility = View.GONE
+                      setOnClickListener {
+                          visibility = View.GONE
+                          webView.visibility = View.VISIBLE
+                          webView.reload()
+                      }
                   }
 
-                  CookieManager.getInstance().setAcceptCookie(true)
-                  CookieManager.getInstance()
-                      .setAcceptThirdPartyCookies(webView, true)
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          if (request.url.scheme == "https" && request.url.host == HOST) return false
+                          try {
+                              startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                          } catch (e: Exception) {
+                              toast("Não foi possível abrir o link")
+                          }
+                          return true
+                      }
+
+                      override fun onPageFinished(view: WebView, url: String) {
+                          // Atrasa a liberação de blobs para dar tempo de salvar o arquivo
+                          view.evaluateJavascript(
+                              "(()=>{const r=URL.revokeObjectURL.bind(URL);" +
+                              "URL.revokeObjectURL=u=>setTimeout(()=>r(u),120000)})()", null
+                          )
+                          CookieManager.getInstance().flush()
+                      }
+
+                      override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                          if (request.isForMainFrame) {
+                              view.visibility = View.GONE
+                              retry.visibility = View.VISIBLE
+                          }
+                      }
+                  }
 
                   webView.webChromeClient = object : WebChromeClient() {
                       override fun onShowFileChooser(
@@ -156,9 +217,11 @@ jobs:
                       ): Boolean {
                           fileCallback?.onReceiveValue(null)
                           fileCallback = callback
-
+                          val pick = Intent(Intent.ACTION_GET_CONTENT)
+                              .addCategory(Intent.CATEGORY_OPENABLE)
+                              .setType("video/mp4")
                           return try {
-                              filePicker.launch(params.createIntent())
+                              startActivityForResult(pick, 1)
                               true
                           } catch (e: Exception) {
                               fileCallback = null
@@ -167,43 +230,124 @@ jobs:
                       }
                   }
 
-                  webView.webViewClient = WebViewClient()
-
-                  webView.setDownloadListener { url, _, _, mimeType, _ ->
-                      val request = DownloadManager.Request(Uri.parse(url))
-                          .setMimeType(mimeType)
-                          .setNotificationVisibility(
-                              DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                          )
-                          .setDestinationInExternalPublicDir(
-                              Environment.DIRECTORY_DOWNLOADS,
-                              "ClipForge_${System.currentTimeMillis()}"
-                          )
-
-                      val manager = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-                      manager.enqueue(request)
+                  webView.setDownloadListener { url, userAgent, disposition, mime, _ ->
+                      if (url.startsWith("blob:") || url.startsWith("data:")) {
+                          saveBlob(url)
+                      } else {
+                          val name = URLUtil.guessFileName(url, disposition, mime)
+                          val req = DownloadManager.Request(Uri.parse(url))
+                              .setMimeType(mime)
+                              .addRequestHeader("User-Agent", userAgent)
+                              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+                          CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
+                          pending.add((getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req))
+                          toast("Baixando...")
+                      }
                   }
 
-                  setContentView(
-                      webView,
-                      FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.MATCH_PARENT
-                      )
-                  )
+                  val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                  else registerReceiver(receiver, filter)
 
-                  webView.loadUrl("https://cortesdomnr.vercel.app")
+                  val root = FrameLayout(this)
+                  root.addView(webView)
+                  root.addView(retry, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.CENTER))
+                  setContentView(root)
+                  webView.loadUrl("https://$HOST")
               }
 
-              override fun onBackPressed() {
-                  if (webView.canGoBack()) {
-                      webView.goBack()
-                  } else {
-                      super.onBackPressed()
+              private fun saveBlob(url: String) {
+                  val js = """
+                      (async()=>{try{
+                        const b=await (await fetch(${org.json.JSONObject.quote(url)})).blob();
+                        ClipSaver.begin(b.type);
+                        for(let i=0;i<b.size;i+=524288){
+                          const d=await new Promise((ok,no)=>{const f=new FileReader();
+                            f.onload=()=>ok(f.result.split(',')[1]);f.onerror=no;
+                            f.readAsDataURL(b.slice(i,i+524288))});
+                          ClipSaver.chunk(d);
+                        }
+                        ClipSaver.end();
+                      }catch(e){ClipSaver.fail()}})()
+                  """
+                  toast("Salvando...")
+                  webView.evaluateJavascript(js, null)
+              }
+
+              inner class Saver {
+                  private var out: OutputStream? = null
+                  private var uri: Uri? = null
+                  private var type = ""
+
+                  @JavascriptInterface
+                  fun begin(mime: String) {
+                      val (ext, m) = when {
+                          mime.startsWith("video") -> "mp4" to "video/mp4"
+                          mime.contains("zip") -> "zip" to "application/zip"
+                          else -> "srt" to "application/x-subrip"
+                      }
+                      type = m
+                      val values = ContentValues().apply {
+                          put(MediaStore.Downloads.DISPLAY_NAME, "ClipForge_${System.currentTimeMillis()}.$ext")
+                          put(MediaStore.Downloads.MIME_TYPE, m)
+                          put(MediaStore.Downloads.IS_PENDING, 1)
+                      }
+                      uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                      out = uri?.let { contentResolver.openOutputStream(it) }
                   }
+
+                  @JavascriptInterface
+                  fun chunk(data: String) {
+                      out?.write(Base64.decode(data, Base64.DEFAULT))
+                  }
+
+                  @JavascriptInterface
+                  fun end() {
+                      val u = uri
+                      if (u == null || out == null) { fail(); return }
+                      out?.close()
+                      out = null
+                      contentResolver.update(u, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                      uri = null
+                      runOnUiThread { share(u, type) }
+                  }
+
+                  @JavascriptInterface
+                  fun fail() {
+                      out?.close()
+                      out = null
+                      uri?.let { contentResolver.delete(it, null, null) }
+                      uri = null
+                      runOnUiThread { toast("Falha ao salvar o arquivo") }
+                  }
+              }
+
+              private fun share(uri: Uri, mime: String) {
+                  toast("Salvo em Downloads")
+                  val send = Intent(Intent.ACTION_SEND)
+                      .setType(mime)
+                      .putExtra(Intent.EXTRA_STREAM, uri)
+                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  startActivity(Intent.createChooser(send, "Compartilhar"))
+              }
+
+              private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != 1) return
+                  fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+                  fileCallback = null
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
               }
 
               override fun onDestroy() {
+                  unregisterReceiver(receiver)
                   fileCallback?.onReceiveValue(null)
                   webView.destroy()
                   super.onDestroy()
@@ -213,11 +357,12 @@ jobs:
 
       - name: Compilar APK
         working-directory: ClipForge
-        run: gradle assembleDebug
+        run: gradle assembleDebug --stacktrace
 
       - name: Disponibilizar APK
         uses: actions/upload-artifact@v4
         with:
           name: ClipForge-Pro-Android
           path: ClipForge/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
           retention-days: 30
