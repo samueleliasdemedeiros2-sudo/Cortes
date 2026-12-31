@@ -1,0 +1,223 @@
+
+name: Gerar APK ClipForge Pro
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Preparar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Preparar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Criar projeto Android
+        run: |
+          mkdir -p ClipForge/app/src/main/java/com/clipforgepro/app
+          mkdir -p ClipForge/app/src/main/res/values
+
+          cat > ClipForge/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ClipForgePro"
+          include(":app")
+          EOF
+
+          cat > ClipForge/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > ClipForge/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.clipforgepro.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.clipforgepro.app"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+          }
+          EOF
+
+          cat > ClipForge/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:label="ClipForge Pro"
+                  android:usesCleartextTraffic="false"
+                  android:hardwareAccelerated="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > ClipForge/app/src/main/java/com/clipforgepro/app/MainActivity.kt <<'EOF'
+          package com.clipforgepro.app
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.webkit.*
+          import android.content.Intent
+          import android.net.Uri
+          import android.app.DownloadManager
+          import android.os.Environment
+          import android.view.ViewGroup
+          import android.widget.FrameLayout
+          import android.webkit.CookieManager
+
+          class MainActivity : Activity() {
+
+              private lateinit var webView: WebView
+              private var fileCallback: ValueCallback<Array<Uri>>? = null
+
+              private val filePicker =
+                  registerForActivityResult(
+                      androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+                  ) { result ->
+                      val data = result.data
+                      val uris = if (result.resultCode == RESULT_OK) {
+                          WebChromeClient.FileChooserParams.parseResult(
+                              result.resultCode, data
+                          )
+                      } else null
+
+                      fileCallback?.onReceiveValue(uris)
+                      fileCallback = null
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  webView = WebView(this)
+
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      databaseEnabled = true
+                      allowFileAccess = true
+                      mediaPlaybackRequiresUserGesture = false
+                  }
+
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance()
+                      .setAcceptThirdPartyCookies(webView, true)
+
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onShowFileChooser(
+                          view: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
+                          fileCallback?.onReceiveValue(null)
+                          fileCallback = callback
+
+                          return try {
+                              filePicker.launch(params.createIntent())
+                              true
+                          } catch (e: Exception) {
+                              fileCallback = null
+                              false
+                          }
+                      }
+                  }
+
+                  webView.webViewClient = WebViewClient()
+
+                  webView.setDownloadListener { url, _, _, mimeType, _ ->
+                      val request = DownloadManager.Request(Uri.parse(url))
+                          .setMimeType(mimeType)
+                          .setNotificationVisibility(
+                              DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                          )
+                          .setDestinationInExternalPublicDir(
+                              Environment.DIRECTORY_DOWNLOADS,
+                              "ClipForge_${System.currentTimeMillis()}"
+                          )
+
+                      val manager = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                      manager.enqueue(request)
+                  }
+
+                  setContentView(
+                      webView,
+                      FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )
+
+                  webView.loadUrl("https://cortesdomnr.vercel.app")
+              }
+
+              override fun onBackPressed() {
+                  if (webView.canGoBack()) {
+                      webView.goBack()
+                  } else {
+                      super.onBackPressed()
+                  }
+              }
+
+              override fun onDestroy() {
+                  fileCallback?.onReceiveValue(null)
+                  webView.destroy()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Compilar APK
+        working-directory: ClipForge
+        run: gradle assembleDebug
+
+      - name: Disponibilizar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipForge-Pro-Android
+          path: ClipForge/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
